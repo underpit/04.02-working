@@ -26,36 +26,124 @@ from telegram.ext import (
 # Константы и окружение
 # -------------------------------------------------------------
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-DEFAULT_DB_PATH = os.path.join(BASE_DIR, "reviews.db")
-FALLBACK_DB_DIR = "/root/ReviewBot_Debug/Main/"
-FALLBACK_DB_PATH = os.path.join(FALLBACK_DB_DIR, "reviews.db")
 UPLOAD_DIR = os.path.join(BASE_DIR, "uploads")
 
 WEBAPP_HOST = os.environ.get("WEBAPP_HOST", "0.0.0.0")  # env: bind host
 WEBAPP_PORT = int(os.environ.get("WEBAPP_PORT", "8080"))  # env: bind port
 WEBHOOK_PORT = int(os.environ.get("WEBHOOK_PORT", "3001"))  # env: optional extra listener for webhook
-WEBAPP_URL = os.environ.get("WEBAPP_URL", f"http://{WEBAPP_HOST}:{WEBAPP_PORT}/debug")  # env: WebApp URL
 
-# API prefix for debug endpoints (default: /api-debug)
-API_PREFIX = (os.environ.get("API_PREFIX") or "/api-debug").strip()
-if API_PREFIX and not API_PREFIX.startswith("/"):
-    API_PREFIX = f"/{API_PREFIX}"
-API_PREFIX = API_PREFIX.rstrip("/")
+
+def _read_json_file(path: str) -> dict:
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except FileNotFoundError as e:
+        raise RuntimeError(f"CONFIG_FILE not found: {path}") from e
+    except json.JSONDecodeError as e:
+        raise RuntimeError(f"CONFIG_FILE invalid JSON: {path}") from e
+    if not isinstance(data, dict):
+        raise RuntimeError("CONFIG_FILE must be a JSON object")
+    return data
+
+
+def _require_str(cfg: dict, key: str) -> str:
+    value = cfg.get(key)
+    if not isinstance(value, str) or not value.strip():
+        raise RuntimeError(f"CONFIG_FILE missing required '{key}'")
+    return value.strip()
+
+
+def _normalize_api_prefix(value: str) -> str:
+    v = (value or "").strip()
+    if not v or v == "/":
+        return ""
+    if not v.startswith("/"):
+        v = f"/{v}"
+    return v.rstrip("/")
+
+
+def _normalize_webapp_prefix(value: str) -> str:
+    v = (value or "").strip()
+    if not v or v == "/":
+        return "/"
+    if not v.startswith("/"):
+        v = f"/{v}"
+    return v.rstrip("/") if v != "/" else "/"
+
+
+def _load_app_config() -> dict:
+    config_path = (os.environ.get("CONFIG_FILE") or "").strip()
+    if not config_path:
+        raise RuntimeError("CONFIG_FILE is required via env")
+    return _read_json_file(config_path)
+
+
+APP_CONFIG = _load_app_config()
+APP_MODE = _require_str(APP_CONFIG, "mode")
+API_PREFIX = _normalize_api_prefix(_require_str(APP_CONFIG, "api_prefix"))
+WEBAPP_PATH_PREFIX = _normalize_webapp_prefix(_require_str(APP_CONFIG, "webapp_path_prefix"))
+ENABLE_ALIAS_ROUTES = bool(APP_CONFIG.get("enable_alias_routes", True))
+CONFIG_PUBLIC_BASE_URL = (APP_CONFIG.get("public_base_url") or "").strip().rstrip("/")
+CONFIG_WEBHOOK_PATH = (APP_CONFIG.get("webhook_path") or "").strip()
+
 # env: optional bot name for logs
 BOT_NAME = (os.environ.get("BOT_NAME") or "").strip()
 # env: webhook path (e.g. /webhook/bot1)
-WEBHOOK_PATH = os.environ.get("WEBHOOK_PATH", "/webhook/bot")
+WEBHOOK_PATH = (os.environ.get("WEBHOOK_PATH") or CONFIG_WEBHOOK_PATH).strip()
+if not WEBHOOK_PATH:
+    raise RuntimeError("WEBHOOK_PATH is required via env")
 # env: optional webhook secret token (validated on requests)
 WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET")
 # env: public base URL used for setWebhook (e.g. https://ipuerwebhookservice.ru)
-PUBLIC_BASE_URL = (os.environ.get("PUBLIC_BASE_URL") or "").strip().rstrip("/")
+PUBLIC_BASE_URL = (os.environ.get("PUBLIC_BASE_URL") or CONFIG_PUBLIC_BASE_URL).strip().rstrip("/")
 
 if WEBHOOK_PATH and not WEBHOOK_PATH.startswith("/"):
     WEBHOOK_PATH = f"/{WEBHOOK_PATH}"
 
+
+def _build_webapp_url() -> str:
+    base = PUBLIC_BASE_URL or f"http://{WEBAPP_HOST}:{WEBAPP_PORT}"
+    if not base:
+        return ""
+    base = base.rstrip("/")
+    if WEBAPP_PATH_PREFIX == "/":
+        return f"{base}/"
+    return f"{base}{WEBAPP_PATH_PREFIX}"
+
+
+WEBAPP_URL = _build_webapp_url()
+
 LOG_PREFIX = f"[{BOT_NAME}] " if BOT_NAME else ""
 STARTED_AT = datetime.utcnow()
 LAST_UPDATE_TS: Optional[datetime] = None
+
+
+def _build_api_prefixes(primary: str, enable_alias: bool) -> list[str]:
+    prefixes = [primary]
+    if enable_alias:
+        for alias in ("/api", "/api-debug"):
+            if alias not in prefixes:
+                prefixes.append(alias)
+    return prefixes
+
+
+def _build_webapp_prefixes(primary: str, enable_alias: bool) -> list[str]:
+    prefixes = [primary]
+    if enable_alias:
+        for alias in ("/", "/debug", "/webapp"):
+            if alias not in prefixes:
+                prefixes.append(alias)
+    return prefixes
+
+
+API_PREFIXES = _build_api_prefixes(API_PREFIX, ENABLE_ALIAS_ROUTES)
+WEBAPP_ROUTE_PREFIXES = _build_webapp_prefixes(WEBAPP_PATH_PREFIX, ENABLE_ALIAS_ROUTES)
+
+WEBAPP_CONFIG_PAYLOAD = {
+    "mode": APP_MODE,
+    "api_prefix": API_PREFIX,
+    "webapp_path_prefix": WEBAPP_PATH_PREFIX,
+}
 
 def _parse_int_list(value: Optional[str]) -> list[int]:
     if not value:
@@ -69,7 +157,7 @@ def _parse_int_list(value: Optional[str]) -> list[int]:
             logging.getLogger(__name__).warning("Invalid admin id: %s", p)
     return out
 
-ADMIN_IDS = _parse_int_list(os.environ.get("ADMIN_IDS") or os.environ.get("BOT_ADMIN_IDS"))
+ADMIN_IDS = _parse_int_list(os.environ.get("ADMIN_IDS"))
 
 def _normalize_webapp_url(raw: str) -> str:
     if not raw:
@@ -107,65 +195,17 @@ TG_MESSAGE_LIMIT = 4096
 REVIEW_TEXT_PREFIX = ""
 CHANNEL_SEND_LOCK = asyncio.Lock()
 
-def load_env_file() -> None:
-    env_path = os.path.join(BASE_DIR, ".env")
-    if not os.path.exists(env_path):
-        return
-    try:
-        with open(env_path, "r", encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if not line or line.startswith("#") or "=" not in line:
-                    continue
-                key, value = line.split("=", 1)
-                key = key.strip()
-                value = value.strip().strip('"').strip("'")
-                if key and key not in os.environ:
-                    os.environ[key] = value
-    except Exception:
-        logging.getLogger(__name__).exception("Failed to load .env")
-
 
 def resolve_db_path() -> str:
-    env_path = os.environ.get("RB_REVIEWS_DB")
-    if env_path:
-        resolved = os.path.abspath(env_path)
-    elif os.path.exists(DEFAULT_DB_PATH):
-        resolved = DEFAULT_DB_PATH
-    elif os.path.exists(FALLBACK_DB_PATH):
-        resolved = FALLBACK_DB_PATH
-    else:
-        resolved = DEFAULT_DB_PATH
-
+    env_path = (os.environ.get("RB_REVIEWS_DB") or "").strip()
+    if not env_path:
+        raise RuntimeError("RB_REVIEWS_DB is required via env and must point to external volume")
+    resolved = os.path.abspath(env_path)
     db_dir = os.path.dirname(resolved)
     if db_dir:
         os.makedirs(db_dir, exist_ok=True)
     return resolved
 
-
-load_env_file()
-
-# Повторно читаем runtime-настройки после load_env_file(),
-# чтобы значения из .env применялись не только к BOT_TOKEN/CHANNEL_ID.
-WEBAPP_HOST = os.environ.get("WEBAPP_HOST", "0.0.0.0")
-WEBAPP_PORT = int(os.environ.get("WEBAPP_PORT", "8080"))
-WEBHOOK_PORT = int(os.environ.get("WEBHOOK_PORT", "3001"))
-WEBAPP_URL = os.environ.get("WEBAPP_URL", f"http://{WEBAPP_HOST}:{WEBAPP_PORT}/debug")
-
-API_PREFIX = (os.environ.get("API_PREFIX") or "/api-debug").strip()
-if API_PREFIX and not API_PREFIX.startswith("/"):
-    API_PREFIX = f"/{API_PREFIX}"
-API_PREFIX = API_PREFIX.rstrip("/")
-
-BOT_NAME = (os.environ.get("BOT_NAME") or "").strip()
-WEBHOOK_PATH = os.environ.get("WEBHOOK_PATH", "/webhook/bot")
-WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET")
-PUBLIC_BASE_URL = (os.environ.get("PUBLIC_BASE_URL") or "").strip().rstrip("/")
-if WEBHOOK_PATH and not WEBHOOK_PATH.startswith("/"):
-    WEBHOOK_PATH = f"/{WEBHOOK_PATH}"
-
-LOG_PREFIX = f"[{BOT_NAME}] " if BOT_NAME else ""
-ADMIN_IDS = _parse_int_list(os.environ.get("ADMIN_IDS") or os.environ.get("BOT_ADMIN_IDS"))
 
 DB_PATH = resolve_db_path()
 
@@ -177,27 +217,12 @@ logger = logging.getLogger(__name__)
 # -------------------------------------------------------------
 # Токены/каналы
 # -------------------------------------------------------------
-bot_config: dict[str, str] = {}
-try:
-    with open("bot_config.json", "r", encoding="utf-8") as f:
-        bot_config = json.load(f)
-except FileNotFoundError:
-    bot_config = {}
-except json.JSONDecodeError as e:
-    logger.error("Bot config error: %s", e)
-
-env_token = os.environ.get("BOT_TOKEN") or os.environ.get("TELEGRAM_BOT_TOKEN")
-env_channel = (
-    os.environ.get("CHANNEL_ID")
-    or os.environ.get("TELEGRAM_CHANNEL_ID")
-    or os.environ.get("BOT_CHANNEL_ID")
-)
-
-BOT_TOKEN = env_token or bot_config.get("telegram_bot_token")
-CHANNEL_ID = env_channel or bot_config.get("channel_id")
+BOT_TOKEN = (os.environ.get("BOT_TOKEN") or "").strip()
+CHANNEL_ID = (os.environ.get("CHANNEL_ID") or "").strip()
+GROUP_IDS = (os.environ.get("GROUP_IDS") or "").strip()
 
 if not BOT_TOKEN or not CHANNEL_ID:
-    raise RuntimeError("BOT_TOKEN and CHANNEL_ID are required via env or bot_config.json")
+    raise RuntimeError("BOT_TOKEN and CHANNEL_ID are required via env")
 
 # -------------------------------------------------------------
 # База данных
@@ -979,11 +1004,18 @@ async def serve_promo(_: web.Request) -> web.Response:
 async def healthcheck(_: web.Request) -> web.Response:
     return web.json_response({"ok": True})
 
+
+async def webapp_config(_: web.Request) -> web.Response:
+    return web.json_response(WEBAPP_CONFIG_PAYLOAD)
+
 async def debug_diag(_: web.Request) -> web.Response:
     return web.json_response(
         {
             "ok": True,
             "mode": "webhook",
+            "app_mode": APP_MODE,
+            "api_prefix": API_PREFIX,
+            "webapp_path_prefix": WEBAPP_PATH_PREFIX,
             "bot_name": BOT_NAME or None,
             "webapp_url": WEBAPP_URL,
             "webhook_path": WEBHOOK_PATH,
@@ -998,7 +1030,10 @@ async def debug_diag(_: web.Request) -> web.Response:
 @web.middleware
 async def api_log_middleware(request: web.Request, handler):
     path = request.path
-    if path == WEBHOOK_PATH or path.startswith("/api/") or path.startswith("/api-debug/") or path.startswith(f"{API_PREFIX}/"):
+    def _matches_prefix(p: str) -> bool:
+        return bool(p) and (path == p or path.startswith(f"{p}/"))
+
+    if path == WEBHOOK_PATH or any(_matches_prefix(p) for p in API_PREFIXES):
         logger.info(
             "%sHTTP request",
             LOG_PREFIX,
@@ -1063,22 +1098,46 @@ def build_web_app(bot: telegram.Bot, application: Application) -> web.Applicatio
     app = web.Application(middlewares=[api_log_middleware])
     app["bot"] = bot
     app["tg_app"] = application
-    app.router.add_get("/", serve_index)
-    app.router.add_get("/webapp", serve_index)
-    app.router.add_get("/debug", serve_index)
-    app.router.add_get("/debug/", serve_index)
+    def _with_prefix(prefix: str, path: str) -> str:
+        if not path.startswith("/"):
+            path = f"/{path}"
+        return f"{prefix}{path}" if prefix else path
+
+    def _add_index_routes(prefix: str) -> None:
+        if prefix == "/":
+            app.router.add_get("/", serve_index)
+            return
+        app.router.add_get(prefix, serve_index)
+        app.router.add_get(f"{prefix}/", serve_index)
+
+    def _add_promo_route(prefix: str) -> None:
+        if prefix != "/":
+            app.router.add_get(f"{prefix}/promo.json", serve_promo)
+
+    def _add_config_route(prefix: str) -> None:
+        if prefix != "/":
+            app.router.add_get(f"{prefix}/config", webapp_config)
+
+    def _add_api_routes(prefix: str) -> None:
+        app.router.add_post(_with_prefix(prefix, "/review"), api_create_review)
+        app.router.add_get(_with_prefix(prefix, "/review"), api_get_reviews)
+        app.router.add_get(_with_prefix(prefix, "/reviews"), api_get_reviews)
+        app.router.add_post(_with_prefix(prefix, "/preview"), api_debug_preview)
+        app.router.add_get(_with_prefix(prefix, "/diag"), debug_diag)
+
+    for prefix in WEBAPP_ROUTE_PREFIXES:
+        _add_index_routes(prefix)
+        _add_promo_route(prefix)
+        _add_config_route(prefix)
+
     app.router.add_get("/health", healthcheck)
-    app.router.add_get(f"{API_PREFIX}/diag", debug_diag)
+    app.router.add_get("/config", webapp_config)
     app.router.add_get("/promo.json", serve_promo)
-    app.router.add_get("/debug/promo.json", serve_promo)
     app.router.add_post(WEBHOOK_PATH, telegram_webhook)
-    app.router.add_post("/api/review", api_create_review)
-    app.router.add_get("/api/review", api_get_reviews)
-    app.router.add_get("/api/reviews", api_get_reviews)
-    app.router.add_post(f"{API_PREFIX}/review", api_create_review)
-    app.router.add_get(f"{API_PREFIX}/review", api_get_reviews)
-    app.router.add_get(f"{API_PREFIX}/reviews", api_get_reviews)
-    app.router.add_post(f"{API_PREFIX}/preview", api_debug_preview)
+
+    for prefix in API_PREFIXES:
+        _add_api_routes(prefix)
+
     app.router.add_static("/uploads/", path=UPLOAD_DIR, show_index=False)
     return app
 

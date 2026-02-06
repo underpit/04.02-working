@@ -841,7 +841,7 @@
       <div style="height:10px"></div>
       <div class="small">Ответ backend</div>
       <pre class="debugBox" id="debugResponseBox"></pre>
-      <div class="hint">Debug-режим включается через ?debug=1 или путь /debug/.</div>
+      <div class="hint">Debug-режим задается в backend config.json (mode=debug).</div>
     </div>
   </section>
 
@@ -988,13 +988,63 @@
 </div>
 
 <script>
-(() => {
+(async () => {
   const tg = window.Telegram?.WebApp ?? null;
   const isTelegram = Boolean(tg?.initData || tg?.initDataUnsafe?.user);
 
+  // ---------- Config
+  let appConfig = {
+    mode: 'prod',
+    api_prefix: '/api',
+    webapp_path_prefix: '/'
+  };
+  let API_BASE = '/api';
+  let basePrefix = '';
+  let DEBUG_MODE = false;
+  let TG_DEBUG = false;
+  let tgDebugBaseText = '';
+
+  function normalizeApiPrefix(v){
+    const raw = String(v || '').trim();
+    if (!raw || raw === '/') return '';
+    return raw.startsWith('/') ? raw.replace(/\/+$/,'') : '/' + raw.replace(/\/+$/,'');
+  }
+  function normalizeWebappPrefix(v){
+    const raw = String(v || '').trim();
+    if (!raw || raw === '/') return '/';
+    const pref = raw.startsWith('/') ? raw : '/' + raw;
+    return pref.replace(/\/+$/,'');
+  }
+  async function loadConfig(){
+    const candidates = ['/config', 'config'];
+    let loaded = false;
+    for (const url of candidates){
+      try{
+        const res = await fetch(url, { cache: 'no-store' });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        const data = await res.json();
+        if (data && typeof data === 'object'){
+          appConfig = { ...appConfig, ...data };
+          loaded = true;
+          break;
+        }
+      }catch(e){
+        console.warn('config load failed for', url, e);
+      }
+    }
+    if (!loaded){
+      console.warn('config load failed, using defaults');
+    }
+    API_BASE = normalizeApiPrefix(appConfig.api_prefix);
+    const wp = normalizeWebappPrefix(appConfig.webapp_path_prefix);
+    basePrefix = (wp === '/') ? '' : wp;
+    DEBUG_MODE = String(appConfig.mode || '').toLowerCase() === 'debug';
+    TG_DEBUG = DEBUG_MODE || location.search.includes('tgdebug=1');
+  }
+
+  await loadConfig();
+
   // ---------- DOM
-  const basePrefix = location.pathname.startsWith('/debug') ? '/debug' : '';
-  const API_BASE = location.pathname.startsWith('/debug') ? '/api-debug' : '/api';
 
   const envBadge = document.getElementById('envBadge');
   const title = document.getElementById('title');
@@ -1085,9 +1135,6 @@
   const tgDebugPanel = document.getElementById('tgDebugPanel');
   const debugPreviewBtn = document.getElementById('debugPreviewBtn');
   const debugResponseBox = document.getElementById('debugResponseBox');
-  const DEBUG_MODE = location.search.includes('debug=1') || location.pathname.includes('/debug');
-  const TG_DEBUG = DEBUG_MODE || location.search.includes('tgdebug=1');
-  let tgDebugBaseText = '';
 
   // ---------- Data
   const CATEGORIES = { tea:"Чай", service:"Сервис", delivery:"Доставка" };
@@ -1775,7 +1822,8 @@
     }catch(e){
       console.error(e);
       historyHint.textContent = 'Не удалось загрузить отзывы.';
-      historyFooter.textContent = 'Проверь backend /api/reviews или /api-debug/reviews.';
+      const hint = API_BASE ? `${API_BASE}/reviews` : '/reviews';
+      historyFooter.textContent = `Проверь backend ${hint}.`;
       loadMoreBtn.disabled = true;
     }
   }
