@@ -1,0 +1,17 @@
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.env
+.env.*
+.venv/
+venv/
+.git/
+.gitignore
+*.db
+uploads/
+bot_config.json
+bot3/
+docker/
+k8s/
+.DS_Store
