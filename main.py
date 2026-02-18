@@ -616,7 +616,7 @@ def _build_text_parts(review: dict) -> tuple[str, str, str, str]:
     lines.append(f"Минусы: {minuses}")
 
     header_text = "\n".join(lines).strip()
-    tags = f"#отзыв #отзыв_{category_title.lower()}"
+    tags = f"#отзыв_{category_title.lower()}"
     review_text = (review.get("text") or "").strip()
 
     full_text = header_text or ""
